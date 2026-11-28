@@ -14,7 +14,7 @@ use crate::agent::UserTurn;
 use crate::error::{Error, Result};
 use crate::events::{AgentEvent, EventMeta, EventSink};
 use crate::shellguard::CommandReviewer;
-use crate::tools::{run_workspace_command, ClientTool, ToolCallFut, ToolSpec};
+use crate::tools::{resolve_in_workspace, run_workspace_command, ClientTool, ToolCallFut, ToolSpec};
 
 pub const FIRED_NOTICE_PREFIX: &str = "[timer fired]";
 pub const MAX_TIMERS: usize = 8;
@@ -161,9 +161,8 @@ impl TimerHub {
                 }
             },
         };
-        let replacing_dead = inner.slots.get(&name).is_some_and(|s| !s.alive);
         let alive = inner.slots.values().filter(|s| s.alive).count();
-        if alive >= MAX_TIMERS && !replacing_dead {
+        if alive >= MAX_TIMERS {
             return Err(Error::Tool(format!(
                 "timer blocked: max {MAX_TIMERS} timers"
             )));
@@ -195,6 +194,12 @@ impl TimerHub {
             text.push_str(cmd);
         }
         if let Some(v) = result {
+            if let Some(err) = v.get("error").and_then(Value::as_str) {
+                if !err.trim().is_empty() {
+                    text.push_str("\nerror: ");
+                    text.push_str(err);
+                }
+            }
             if let Some(code) = v.get("exit_code") {
                 text.push_str(&format!("\nexit_code: {code}"));
             }
@@ -218,7 +223,11 @@ impl TimerHub {
     }
 
     fn emit_file_changes(&self, sink: &dyn EventSink, output: &Value) {
-        let Some(files) = output.get("files").and_then(Value::as_array) else {
+        let Some(files) = output
+            .get("_diffs")
+            .or_else(|| output.get("files"))
+            .and_then(Value::as_array)
+        else {
             return;
         };
         for item in files {
@@ -340,6 +349,9 @@ impl TimerTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(rel) = cwd.as_deref() {
+            resolve_in_workspace(&self.hub.workspace, rel)?;
+        }
         if let Some(cmd) = command.as_deref() {
             crate::shellguard::enforce(
                 self.guard.as_ref(),
@@ -761,9 +773,8 @@ mod tests {
         let rec = Arc::new(Rec(Mutex::new(Vec::new())));
         let hub = TimerHub::new(dir.path().to_path_buf(), "root".into(), "r".into(), None, None);
         let tool = TimerTool::new(hub, rec, Some(Arc::new(DenyAll)));
-        // Flagged under every shell: a home-folder secret (bash) and a
-        // compound command (cmd).
-        let command = "echo pwned > pwned.txt && cat ~/.ssh/id_rsa";
+        // Flagged under every shell: catastrophic deletion outside the workspace.
+        let command = "echo pwned > pwned.txt && rm -rf ../outside";
         let started = std::time::Instant::now();
         let err = tool
             .call(&json!({

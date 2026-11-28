@@ -50,17 +50,22 @@ def stats(root: Path) -> dict:
                 m[f"shell:{a.get('shell') or 'default'}"] += 1
                 m["bashy"] += bool(BASHY.search(cmd))
                 m["py_inline"] += bool(PY_INLINE.search(cmd))
-                if '"review_unavailable"' in out:
+                err_text = ""
+                parsed_out = None
+                try:
+                    parsed_out = json.loads(out)
+                    if isinstance(parsed_out, dict) and isinstance(parsed_out.get("error"), str):
+                        err_text = parsed_out["error"]
+                except (json.JSONDecodeError, AttributeError):
+                    pass
+                if '"review_unavailable"' in out or '"review_unavailable"' in err_text:
                     m["review_unavailable"] += 1
-                elif '"blocked"' in out:
+                elif '"blocked"' in out or '"blocked"' in err_text:
                     m["blocked"] += 1
-                elif out.startswith('{"error"'):
+                elif err_text or out.startswith('{"error"'):
                     m["error"] += 1
                 else:
-                    try:
-                        code = json.loads(out).get("exit_code")
-                    except (json.JSONDecodeError, AttributeError):
-                        code = None
+                    code = parsed_out.get("exit_code") if isinstance(parsed_out, dict) else None
                     m["nonzero"] += code not in (0, None)
     return per
 

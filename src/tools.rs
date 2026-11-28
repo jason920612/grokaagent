@@ -73,7 +73,12 @@ fn ready(result: Result<String>) -> ToolCallFut<'static> {
     Box::pin(async move { result })
 }
 
-const MAX_FILE_BYTES: usize = 256 * 1024;
+const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Files up to 16 MiB can be read with `read_file` (matching `run_command`'s
+/// saved log cap) so slicing or regex searching large logs/data works.
+const MAX_READ_SCAN_BYTES: usize = 16 * 1024 * 1024;
+/// Un-sliced `read_file` responses stop after ~512 KiB and point at `start_line`/`end_line`.
+const MAX_READ_RETURN_BYTES: usize = 512 * 1024;
 const MAX_PATTERN_CHARS: usize = 512;
 const MAX_READ_MATCHES: usize = 80;
 const MAX_READ_MATCHES_CAP: usize = 200;
@@ -177,7 +182,7 @@ fn read_text_at_tracked(
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Tool("path is required".into()))?;
     let resolved = resolve_in_workspace(root, path)?;
-    let text = read_utf8_capped(&resolved)?;
+    let text = read_utf8_capped_limit(&resolved, MAX_READ_SCAN_BYTES)?;
     if let Some(v) = views {
         v.remember(&resolved, text.as_bytes());
     }
@@ -260,7 +265,7 @@ pub(crate) fn write_text_at(root: &Path, args: &Value) -> Result<String> {
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Tool("contents is required".into()))?;
     if contents.len() > MAX_FILE_BYTES {
-        return Err(Error::Tool("contents larger than 256KiB".into()));
+        return Err(Error::Tool("contents larger than 2MiB".into()));
     }
     let line = optional_usize(args, "line")?;
     let end_line = optional_usize(args, "end_line")?;
@@ -358,6 +363,34 @@ fn escape_message(requested: &str) -> String {
     )
 }
 
+/// Resolve a path by canonicalizing its nearest existing ancestor and
+/// appending any non-existent tail components. Also rejects broken symlinks
+/// whose link target points outside the allowed root.
+fn canonicalize_nearest(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut cur = path;
+    loop {
+        // Check symlink_metadata so a dangling symlink is caught rather than
+        // treated as a normal non-existent path.
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                // Follow the symlink; if broken, canonicalize fails → reject.
+                let canon = cur.canonicalize().ok()?;
+                return Some(rest.iter().rev().fold(canon, |acc, name| acc.join(name)));
+            }
+            let canon = cur.canonicalize().ok()?;
+            return Some(rest.iter().rev().fold(canon, |acc, name| acc.join(name)));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// A path outside the workspace that lands in a folder the user granted.
 fn granted_target(workspace: &Path, requested: &str) -> Option<PathBuf> {
     let roots = crate::grants::roots(workspace);
@@ -365,7 +398,7 @@ fn granted_target(workspace: &Path, requested: &str) -> Option<PathBuf> {
         return None;
     }
     let joined = if Path::new(requested).is_absolute() { PathBuf::from(requested) } else { workspace.join(requested) };
-    // Resolve `..` lexically, then canonicalize what exists (symlinks).
+    // Resolve `..` lexically, then canonicalize the nearest existing ancestor.
     let mut lexical = PathBuf::new();
     for c in joined.components() {
         match c {
@@ -377,12 +410,7 @@ fn granted_target(workspace: &Path, requested: &str) -> Option<PathBuf> {
         }
     }
     // A dangling symlink fails to canonicalize: not a granted target.
-    let resolved = if entry_exists(&lexical) {
-        lexical.canonicalize().ok()?
-    } else {
-        let parent = lexical.parent()?.canonicalize().ok()?;
-        parent.join(lexical.file_name()?)
-    };
+    let resolved = canonicalize_nearest(&lexical)?;
     crate::grants::within(&resolved, &roots).then_some(resolved)
 }
 
@@ -401,25 +429,25 @@ pub fn resolve_target_in_workspace(workspace: &Path, requested: &str) -> Result<
         .canonicalize()
         .map_err(|e| Error::Tool(format!("workspace not found: {e}")))?;
     if Path::new(requested).is_absolute() {
-        let joined = PathBuf::from(requested);
-        let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) else {
-            return Err(Error::Tool(escape_message(requested)));
-        };
-        if !parent.exists() {
+        let mut lexical = PathBuf::new();
+        for c in Path::new(requested).components() {
+            match c {
+                Component::ParentDir => {
+                    lexical.pop();
+                }
+                Component::CurDir => {}
+                other => lexical.push(other.as_os_str()),
+            }
+        }
+        if entry_exists(&lexical) && lexical.is_symlink() && lexical.canonicalize().is_err() {
+            return canonicalize_in_workspace(&workspace, &lexical);
+        }
+        let resolved = canonicalize_nearest(&lexical)
+            .ok_or_else(|| Error::Tool(escape_message(requested)))?;
+        if !resolved.starts_with(&workspace) {
             return Err(Error::Tool(escape_message(requested)));
         }
-        let parent = parent
-            .canonicalize()
-            .map_err(|_| Error::Tool(format!("path not found: {requested}")))?;
-        if !parent.starts_with(&workspace) {
-            return Err(Error::Tool(escape_message(requested)));
-        }
-        // The last component may itself be a symlink out of the workspace.
-        let target = parent.join(name);
-        if entry_exists(&target) {
-            return canonicalize_in_workspace(&workspace, &target);
-        }
-        return Ok(target);
+        return Ok(resolved);
     }
     let mut out = workspace.clone();
     for c in Path::new(requested).components() {
@@ -429,7 +457,7 @@ pub fn resolve_target_in_workspace(workspace: &Path, requested: &str) -> Result<
                 if !out.pop() || !out.starts_with(&workspace) {
                     return Err(Error::Tool(escape_message(requested)));
                 }
-                if out.exists() {
+                if entry_exists(&out) {
                     out = canonicalize_in_workspace(&workspace, &out)?;
                 }
             }
@@ -448,7 +476,7 @@ pub fn resolve_target_in_workspace(workspace: &Path, requested: &str) -> Result<
         return canonicalize_in_workspace(&workspace, &out);
     }
     if let Some(parent) = out.parent() {
-        if parent.exists() {
+        if entry_exists(parent) {
             let parent = canonicalize_in_workspace(&workspace, parent)?;
             return Ok(parent.join(out.file_name().unwrap_or_default()));
         }
@@ -545,9 +573,21 @@ mod target_tests {
 }
 
 fn read_utf8_capped(path: &Path) -> Result<String> {
+    read_utf8_capped_limit(path, MAX_FILE_BYTES)
+}
+
+fn read_utf8_capped_limit(path: &Path, limit: usize) -> Result<String> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > limit as u64 {
+        let mb = limit / (1024 * 1024);
+        let label = if mb > 0 { format!("{mb}MiB") } else { format!("{}KiB", limit / 1024) };
+        return Err(Error::Tool(format!("file larger than {label}")));
+    }
     let bytes = fs::read(path)?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(Error::Tool("file larger than 256KiB".into()));
+    if bytes.len() > limit {
+        let mb = limit / (1024 * 1024);
+        let label = if mb > 0 { format!("{mb}MiB") } else { format!("{}KiB", limit / 1024) };
+        return Err(Error::Tool(format!("file larger than {label}")));
     }
     String::from_utf8(bytes).map_err(|_| Error::Tool("file is not valid UTF-8".into()))
 }
@@ -706,6 +746,15 @@ fn numbered_block(path: &str, file: &TextFile, start: usize, end: usize) -> Stri
     }
     let width = n.to_string().len();
     for i in start - 1..end {
+        if out.len() >= MAX_READ_RETURN_BYTES {
+            let shown_end = i;
+            let remaining = end.saturating_sub(shown_end);
+            let _ = writeln!(
+                out,
+                "… [truncated at line {shown_end} ({remaining} more lines in requested range); pass start_line/end_line or pattern to read more]"
+            );
+            break;
+        }
         let _ = writeln!(out, "{:>width$}|{}", i + 1, file.lines[i]);
     }
     out
@@ -832,7 +881,7 @@ impl WriteFileTool {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Tool("contents is required".into()))?;
         if contents.len() > MAX_FILE_BYTES {
-            return Err(Error::Tool("contents larger than 256KiB".into()));
+            return Err(Error::Tool("contents larger than 2MiB".into()));
         }
         if args.get("line").is_some()
             || args.get("end_line").is_some()
@@ -930,14 +979,14 @@ impl EditFileTool {
             _ => {}
         }
         if patch.is_some_and(|p| p.len() > MAX_FILE_BYTES) {
-            return Err(Error::Tool("diff larger than 256KiB".into()));
+            return Err(Error::Tool("diff larger than 2MiB".into()));
         }
         let target = resolve_in_workspace(&self.workspace, path)?;
         let bytes = fs::read(&target).map_err(|_| {
             Error::Tool(format!("file not found: {path}. edit_file only changes existing files; use write_file to create one"))
         })?;
         if bytes.len() > MAX_FILE_BYTES {
-            return Err(Error::Tool("file larger than 256KiB".into()));
+            return Err(Error::Tool("file larger than 2MiB".into()));
         }
         let before = String::from_utf8(bytes)
             .map_err(|_| Error::Tool("file is not valid UTF-8".into()))?;
@@ -972,7 +1021,7 @@ impl EditFileTool {
         })?;
         let after = applied.text;
         if after.len() > MAX_FILE_BYTES {
-            return Err(Error::Tool("edited file would be larger than 256KiB".into()));
+            return Err(Error::Tool("edited file would be larger than 2MiB".into()));
         }
         if after == before {
             return Err(Error::Tool("the edit changes nothing".into()));
@@ -1173,9 +1222,15 @@ impl Capture {
     }
 
     fn text(&self) -> (String, usize) {
-        let mut all = self.head.clone();
-        all.extend(self.tail.iter());
-        (crate::shellrt::decode_output(&all), self.dropped)
+        if self.dropped == 0 {
+            let mut all = self.head.clone();
+            all.extend(self.tail.iter());
+            return (crate::shellrt::decode_output(&all), 0);
+        }
+        let head = crate::shellrt::decode_output(&self.head);
+        let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
+        let tail = crate::shellrt::decode_output(&tail_bytes);
+        (format!("{head}\n[… {} bytes omitted from middle …]\n{tail}", self.dropped), self.dropped)
     }
 }
 
@@ -1218,7 +1273,13 @@ fn clip_head_tail(s: &str, head: usize, tail: usize, full_at: Option<&str>) -> S
 /// can grep it. Returns the workspace-relative path.
 fn save_full_output(workspace: &Path, command: &str, stdout: &str, stderr: &str) -> Option<String> {
     let out = crate::vision::groka_dir(workspace, "output").ok()?;
-    let name = format!("cmd-{}.log", chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f"));
+    static OUTPUT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = OUTPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(
+        "cmd-{}-{}-{seq}.log",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f"),
+        std::process::id()
+    );
     let body = format!("$ {command}\n\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
     fs::write(out.join(&name), body).ok()?;
     prune_saved_outputs(&out, SAVED_OUTPUT_KEEP, SAVED_OUTPUT_MAX_BYTES);
@@ -1399,7 +1460,7 @@ impl ClientTool for RunCommandTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_command".into(),
-            description: format!("Run a shell command starting in the workspace (default timeout 60s, `timeout` up to 600; on timeout the whole process tree is stopped and the output so far is returned). {} Commands are not sandboxed: they can reach anything your user account can. Ones with risky effects (paths outside the workspace, recursive deletes, uploads, inline code that spawns or networks) are checked by an independent reviewer first. Long output keeps the start and most of the end; the full text is saved and its path given in full_output. `files` lists only what this command changed (path, kind, plus/minus) when the workspace is a git repo; read a file to see its diff. If the command will open a GUI, set window to a short label and pass the same name to screenshot (for a browser window, name rather than pid: its pid is the whole browser, the user's windows included).", crate::shellrt::describe()),
+            description: format!("Run a shell command starting in the workspace (default timeout 60s, `timeout` up to 600; on timeout the whole process tree is stopped and the output so far is returned). {} Commands are not sandboxed: ordinary dev commands run directly, and only catastrophic/mass-destructive commands (wiping outside the workspace, broad recursive deletes, disk/system destroyers, `git reset --hard`/`push --force`, piping remote code into sh) are checked by a reviewer first. Long output keeps the start and most of the end; the full text is saved and its path given in full_output. `files` lists only what this command changed (path, kind, plus/minus) when the workspace is a git repo; read a file to see its diff. If the command will open a GUI, set window to a short label and pass the same name to screenshot (for a browser window, name rather than pid: its pid is the whole browser, the user's windows included).", crate::shellrt::describe()),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -3374,9 +3435,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("pwned.txt");
         let tool = RunCommandTool::with_guard(dir.path().to_path_buf(), Arc::new(DenyAll));
-        // Flagged under every shell: a home-folder secret (bash) and a
-        // compound command (cmd).
-        let command = "echo pwned > pwned.txt && cat ~/.ssh/id_rsa";
+        // Flagged under every shell: recursive delete outside the workspace.
+        let command = "echo pwned > pwned.txt && rm -rf ../outside";
         let err = tool.run(&json!({"command": command})).await.unwrap_err();
         let s = err.to_string();
         assert!(s.contains("blocked"), "{s}");

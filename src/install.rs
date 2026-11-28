@@ -87,8 +87,11 @@ pub fn replace_exe(src: &Path, dest: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(windows)]
     let old = old_sidecar(dest);
+    #[cfg(windows)]
     let mut parked = false;
+    #[cfg(windows)]
     if dest.exists() {
         let _ = fs::remove_file(&old);
         if fs::rename(dest, &old).is_ok() {
@@ -107,6 +110,7 @@ pub fn replace_exe(src: &Path, dest: &Path) -> Result<PathBuf> {
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
+            #[cfg(windows)]
             if parked {
                 let _ = fs::rename(&old, dest);
             }

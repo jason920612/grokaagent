@@ -167,20 +167,29 @@ fn boot_provider(
     model: Option<String>,
     persist: bool,
 ) -> grokaagent::Result<(ProviderConfig, String)> {
-    let mut cfg = ProviderConfig::load();
     let override_set = api.base_url.is_some()
         || api.api_key.is_some()
         || api.context.is_some()
         || model.is_some();
+    if persist && override_set {
+        // Persist only explicit CLI overrides on top of the saved file, never
+        // ambient env vars like OPENAI_API_KEY.
+        let mut saved = ProviderConfig::load_saved();
+        saved.apply_cli(
+            api.base_url.clone(),
+            api.api_key.clone(),
+            api.context.as_deref(),
+            model.as_deref(),
+        );
+        let _ = saved.save();
+    }
+    let mut cfg = ProviderConfig::load();
     cfg.apply_cli(
         api.base_url,
         api.api_key,
         api.context.as_deref(),
         model.as_deref(),
     );
-    if persist && override_set {
-        let _ = cfg.save();
-    }
     let model = cfg.effective_model().to_string();
     if cfg.route().is_openai() && model.is_empty() {
         return Err(grokaagent::Error::Provider(

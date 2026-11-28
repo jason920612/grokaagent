@@ -135,11 +135,18 @@ impl OpenAiCompatProvider {
         if let Some(v) = self.gateway.get() {
             return *v;
         }
-        let url = health_url(&self.base_url);
-        let mut req = self.client.get(&url).header("Accept", "application/json");
-        if !self.api_key.is_empty() {
-            req = req.bearer_auth(&self.api_key);
+        // Only probe local loopback endpoints; never send requests or API keys
+        // to an arbitrary remote host's /health path.
+        if !is_loopback_url(&self.base_url) {
+            let _ = self.gateway.set(false);
+            return false;
         }
+        let url = health_url(&self.base_url);
+        let req = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .header("Accept", "application/json");
         let hit = match req.send().await {
             Ok(resp) if resp.status().as_u16() == 200 => match resp.json::<Value>().await {
                 Ok(body) => {
@@ -297,6 +304,7 @@ impl Provider for OpenAiCompatProvider {
             return Ok(parsed);
         }
         let mut stream = resp.bytes_stream();
+        let mut decoder = crate::provider::Utf8StreamDecoder::default();
         let mut buf = String::new();
         let mut acc = ChatStream::default();
         loop {
@@ -308,10 +316,14 @@ impl Provider for OpenAiCompatProvider {
                     return Err(Error::Provider("stream idle: no event for 180s".into()));
                 }
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            decoder.push(&chunk, &mut buf);
             while let Some(block) = take_sse_block(&mut buf) {
                 acc.feed(&block, on_text, on_reasoning)?;
             }
+        }
+        decoder.finish(&mut buf);
+        while let Some(block) = take_sse_block(&mut buf) {
+            acc.feed(&block, on_text, on_reasoning)?;
         }
         if !buf.trim().is_empty() {
             acc.feed(&buf, on_text, on_reasoning)?;
@@ -346,6 +358,21 @@ pub fn normalize_base(url: &str) -> Result<String> {
         ));
     }
     Ok(u)
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or("");
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 fn health_url(base: &str) -> String {
@@ -1163,8 +1190,8 @@ fn parse_dsml_tools(text: &str) -> (String, Vec<FunctionCall>) {
             let Some(nq) = a.find('"') else { break };
             let key = a[..nq].to_string();
             let after_key = &a[nq + 1..];
-            let is_string = after_key.contains("string=\"true\"");
             let Some(gt) = after_key.find('>') else { break };
+            let is_string = after_key[..gt].contains("string=\"true\"");
             let val_src = &after_key[gt + 1..];
             let close_p = format!("</{MARK}parameter>");
             let Some(vend) = val_src.find(&close_p) else { break };
@@ -1309,7 +1336,7 @@ impl ChatStream {
                 self.id = id.to_string();
             }
         }
-        if v.get("usage").is_some() {
+        if v.get("usage").is_some_and(|u| !u.is_null()) {
             self.usage = cache_usage(&v);
         }
         let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else {
@@ -1376,15 +1403,31 @@ impl ChatStream {
                 },
             });
         }
-        if self.text.is_empty() && function_calls.is_empty() && self.reasoning.is_empty() {
+        let mut text = self.text;
+        let mut reasoning = self.reasoning;
+        if reasoning.is_empty() {
+            let (rest, think) = split_think(&text);
+            if !think.is_empty() {
+                text = rest;
+                reasoning = think;
+            }
+        }
+        if function_calls.is_empty() {
+            let (rest, dsml) = parse_dsml_tools(&text);
+            if !dsml.is_empty() {
+                text = rest;
+                function_calls = dsml;
+            }
+        }
+        if text.is_empty() && function_calls.is_empty() && reasoning.is_empty() {
             return Err(Error::Provider(
                 "stream ended without assistant text or tool calls".into(),
             ));
         }
         Ok(complete_from_chat(
             self.id,
-            self.text,
-            self.reasoning,
+            text,
+            reasoning,
             function_calls,
             self.usage,
         ))
@@ -1634,6 +1677,56 @@ mod tests {
             health_url("http://127.0.0.1:40013/v1"),
             "http://127.0.0.1:40013/health"
         );
+        assert!(is_loopback_url("http://127.0.0.1:40013/v1"));
+        assert!(is_loopback_url("http://localhost:8080/v1"));
+        assert!(is_loopback_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn tool_attached_images_follow_parallel_tool_results() {
+        let input = vec![
+            json!({"role": "user", "content": "check shot"}),
+            json!({"type": "function_call", "call_id": "c1", "name": "screenshot", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "c2", "name": "now", "arguments": "{}"}),
+            json!({
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    {"type": "input_text", "text": "{\"ok\":true}"},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,abc", "detail": "high"}
+                ]
+            }),
+            json!({"type": "function_call_output", "call_id": "c2", "output": "noon"}),
+        ];
+        let msgs = chat_messages("", &input);
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "user"]);
+        assert_eq!(msgs[2]["content"], "{\"ok\":true}");
+        assert_eq!(msgs[3]["content"], "noon");
+        let img_parts = msgs[4]["content"].as_array().unwrap();
+        assert!(img_parts.iter().any(|p| p["type"] == "image_url" && p["image_url"]["url"] == "data:image/jpeg;base64,abc"));
+    }
+
+    #[test]
+    fn stream_parses_think_dsml_and_ignores_null_usage() {
+        let mut acc = ChatStream::default();
+        let on_text = |_: &str| {};
+        let on_r = |_: &str| {};
+        acc.feed(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<think>plan</think>\\n<｜DSML｜tool_calls><｜DSML｜invoke name=\\\"read\\\"><｜DSML｜parameter name=\\\"n\\\" string=\\\"false\\\">42</｜DSML｜parameter><｜DSML｜parameter name=\\\"s\\\" string=\\\"true\\\">hi</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>\"}}],\"usage\":{\"prompt_tokens\":50}}\n\n",
+            &on_text,
+            &on_r,
+        )
+        .unwrap();
+        acc.feed("data: {\"choices\":[],\"usage\":null}\n\n", &on_text, &on_r).unwrap();
+        let r = acc.finish().unwrap();
+        assert_eq!(r.usage.input_tokens, 50);
+        assert_eq!(crate::provider::extract_reasoning_text(&r.output_items), "plan");
+        assert_eq!(r.function_calls.len(), 1);
+        let args: Value = serde_json::from_str(&r.function_calls[0].arguments).unwrap();
+        assert_eq!(args["n"], 42);
+        assert_eq!(args["s"], "hi");
     }
 
     #[test]

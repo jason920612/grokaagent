@@ -1107,12 +1107,12 @@ pub async fn run<P: Provider + Clone + 'static>(
         model: start_model.clone(),
     });
 
-    let window = if cfg.context_window == 0 {
+    let mut window = if cfg.context_window == 0 {
         compact::context_window(&start_model)
     } else {
         cfg.context_window
     };
-    let budget = compact::Budget::new(window);
+    let mut budget = compact::Budget::new(window);
     // 0 = the tail is sized by tokens only.
     let max_tail_items = (cfg.compact_keep_recent > 0).then_some(cfg.compact_keep_recent);
 
@@ -1317,6 +1317,15 @@ pub async fn run<P: Provider + Clone + 'static>(
 
         let (model, effort, send_reasoning, server_tools) = live_knobs(&cfg);
         if model != last_model || server_tools != last_server_tools {
+            if model != last_model {
+                if cfg.context_window == 0 {
+                    window = compact::context_window(&model);
+                    budget = compact::Budget::new(window);
+                }
+                calib = 1.0;
+                last_usage = CacheUsage::default();
+                usage_base_len = 0;
+            }
             cache_key = prompt_cache_key(&model, &tools.specs_for(&server_tools), &server_tools, &run_id);
             pending = history.clone();
             last_model = model.clone();
@@ -1651,6 +1660,7 @@ pub async fn run<P: Provider + Clone + 'static>(
             match r {
                 Ok(Err(e))
                     if transient_attempt < MAX_TRANSIENT_RETRIES
+                        && !crate::repeat::is_loop(&e)
                         && crate::provider::transient_error(&e) =>
                 {
                     let wait = transient_backoff(transient_attempt);
@@ -1855,7 +1865,19 @@ pub async fn run<P: Provider + Clone + 'static>(
                 }
             }
             for call in response.function_calls {
-                let args: Value = serde_json::from_str(&call.arguments).unwrap_or(json!({}));
+                let parsed_args: std::result::Result<Value, serde_json::Error> =
+                    if call.arguments.trim().is_empty() {
+                        Ok(json!({}))
+                    } else {
+                        serde_json::from_str(&call.arguments)
+                    };
+                let (args, bad_args_err) = match parsed_args {
+                    Ok(v) => (v, None),
+                    Err(e) => (
+                        json!({}),
+                        Some(format!("invalid JSON arguments for {}: {e}", call.name)),
+                    ),
+                };
                 if interrupted || cfg.cancel.as_ref().is_some_and(CancelFlag::is_set) {
                     emit_cancelled_tool(
                         sink,
@@ -1878,10 +1900,14 @@ pub async fn run<P: Provider + Clone + 'static>(
                     args: args.clone(),
                     kind: "client".into(),
                 });
-                let (mut output, cancelled) = match race_cancel(&cfg.cancel, tools.call(&call.name, &args)).await {
-                    Ok(Ok(o)) => (o, false),
-                    Ok(Err(e)) => (json!({"error": e.to_string()}).to_string(), false),
-                    Err(()) => (cancelled_tool_output(), true),
+                let (mut output, cancelled) = if let Some(msg) = bad_args_err {
+                    (json!({"error": msg}).to_string(), false)
+                } else {
+                    match race_cancel(&cfg.cancel, tools.call(&call.name, &args)).await {
+                        Ok(Ok(o)) => (o, false),
+                        Ok(Err(e)) => (json!({"error": e.to_string()}).to_string(), false),
+                        Err(()) => (cancelled_tool_output(), true),
+                    }
                 };
                 interrupted |= cancelled;
                 // Attach before reporting the result: when no pixels go out,
@@ -4059,7 +4085,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             usage: CacheUsage {
-                input_tokens: 6_000,
+                input_tokens: 7_500,
                 cached_tokens: 0, output_tokens: 0,
             },
             output_items: vec![
@@ -4199,7 +4225,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             usage: CacheUsage {
-                input_tokens: 6_000,
+                input_tokens: 7_500,
                 cached_tokens: 0, output_tokens: 0,
             },
             output_items: vec![
@@ -4299,7 +4325,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             usage: CacheUsage {
-                input_tokens: 6_000,
+                input_tokens: 7_500,
                 cached_tokens: 0, output_tokens: 0,
             },
             output_items: vec![
@@ -4348,24 +4374,24 @@ mod tests {
 
     #[test]
     fn a_splice_near_the_start_point_gives_way_unless_a_fold_cannot_do_better() {
-        // 128K: target 28,160, start 51,200 (halfway 39,680), trigger 64,000.
+        // 128K: target 44,800, start 74,240 (halfway 59,520), trigger 89,600.
         let b = compact::Budget::new(128_000);
         // Landed at most halfway to the start point: keep it.
-        assert!(splice_is_good_enough(35_000, Some(20_000), &b));
+        assert!(splice_is_good_enough(55_000, Some(35_000), &b));
         // Past halfway, and a fresh fold gets much lower: the next fold (and
         // cache miss) would follow within a few turns, so refuse.
-        assert!(!splice_is_good_enough(45_000, Some(25_000), &b));
-        assert!(!splice_is_good_enough(57_600, Some(30_000), &b));
+        assert!(!splice_is_good_enough(65_000, Some(40_000), &b));
+        assert!(!splice_is_good_enough(82_000, Some(45_000), &b));
         // A fresh fold could not get much lower (fixed costs): keep it.
-        assert!(splice_is_good_enough(45_000, Some(42_000), &b));
-        assert!(splice_is_good_enough(57_600, Some(54_000), &b));
+        assert!(splice_is_good_enough(65_000, Some(61_000), &b));
+        assert!(splice_is_good_enough(82_000, Some(78_000), &b));
         // Nothing left to fold: keep it.
-        assert!(splice_is_good_enough(60_000, None, &b));
+        assert!(splice_is_good_enough(85_000, None, &b));
         // At or over the trigger while a fresh fold gets under it: refuse,
         // or the next turn folds again.
-        assert!(!splice_is_good_enough(64_500, Some(60_000), &b));
+        assert!(!splice_is_good_enough(90_000, Some(85_000), &b));
         // Over the trigger and a fresh fold would be too: keep it.
-        assert!(splice_is_good_enough(66_000, Some(64_000), &b));
+        assert!(splice_is_good_enough(92_000, Some(90_000), &b));
     }
 
     #[tokio::test]
@@ -4727,12 +4753,12 @@ mod tests {
         DynRun { out, calls, events, seen, folds: folds.load(std::sync::atomic::Ordering::SeqCst), fold_reqs }
     }
 
-    // Window 10,000: start 4,000, trigger 5,000, target 2,200. Nine pads
-    // bring turn 2 to ~4,600 (no server usage: measured locally).
+    // Window 10,000: start 5,800, trigger 7,000, target 3,500. Twelve pads
+    // bring turn 2 to ~6,150 (no server usage: measured locally).
 
     #[tokio::test]
     async fn a_background_fold_is_spliced_in_as_soon_as_it_is_ready() {
-        let r = dyn_run(vec![now_call("c1", 9), now_call("c2", 0), done_reply()], 10_000, false, FoldScript::ok(MEMORY)).await;
+        let r = dyn_run(vec![now_call("c1", 12), now_call("c2", 0), done_reply()], 10_000, false, FoldScript::ok(MEMORY)).await;
         assert_eq!(r.out.text, "done");
         assert!(r.noticed("背景整理長期記憶中"), "the user sees it start");
         assert_eq!(r.folds, 1);
@@ -4740,12 +4766,12 @@ mod tests {
         let compactions = r.compactions();
         assert_eq!(compactions.len(), 1, "{compactions:?}");
         assert_eq!(compactions[0].0, "lived (dynamic)");
-        assert!(compactions[0].1 < 5_000, "spliced in before the trigger: {compactions:?}");
+        assert!(compactions[0].1 < 7_000, "spliced in before the trigger: {compactions:?}");
         let last = r.calls.last().unwrap();
         assert_eq!(compact::previous_memory(&last.input).map(|m| m.contains("kernel ABI is frozen")), Some(true));
         let mem_at = last.input.iter().position(|i| i["content"].as_str().is_some_and(|t| t.contains(COMPACT_MARK))).unwrap();
-        let pad_at = last.input.iter().position(|i| i["content"].as_str().is_some_and(|t| t.starts_with("pad-c1-7 ")));
-        assert!(pad_at.is_some_and(|p| p < mem_at), "the user's newest folded words are kept verbatim, before the memory");
+        let pad_before_mem = last.input[..mem_at].iter().any(|i| i["content"].as_str().is_some_and(|t| t.starts_with("pad-c1-")));
+        assert!(pad_before_mem, "the user's newest folded words are kept verbatim, before the memory");
         let memory = compact::previous_memory(&last.input).unwrap();
         assert!(memory.contains("## Original request\nship the kernel"), "{memory}");
         // The fold request is served from the conversation's cache: same key,
@@ -4766,7 +4792,7 @@ mod tests {
         // The fold is answered only after three more tool calls: turns 2-4
         // go on while it runs, each still in the band.
         let r = dyn_run(
-            vec![now_call("c1", 9), now_call("c2", 0), now_call("c3", 0), now_call("c4", 0), now_call("c5", 0), now_call("c6", 0), done_reply()],
+            vec![now_call("c1", 12), now_call("c2", 0), now_call("c3", 0), now_call("c4", 0), now_call("c5", 0), now_call("c6", 0), done_reply()],
             10_000,
             false,
             FoldScript::after_tools(MEMORY, 3),
@@ -4783,7 +4809,7 @@ mod tests {
         // The fold is slow; meanwhile eight pads arrive and cross the
         // trigger. Spliced, it would still be over the trigger.
         let r = dyn_run(
-            vec![now_call("c1", 9), now_call("c2", 8), done_reply()],
+            vec![now_call("c1", 12), now_call("c2", 8), done_reply()],
             10_000,
             false,
             FoldScript::after_tools(MEMORY, 1),
@@ -4801,7 +4827,7 @@ mod tests {
         // Answered at once (during turn 2's tool call), so turn 3 finds it
         // finished; the eight pads that arrived meanwhile would leave the
         // splice over the trigger, while a fresh fold gets much lower.
-        let r = dyn_run(vec![now_call("c1", 9), now_call("c2", 8), done_reply()], 10_000, false, FoldScript::ok(MEMORY)).await;
+        let r = dyn_run(vec![now_call("c1", 12), now_call("c2", 8), done_reply()], 10_000, false, FoldScript::ok(MEMORY)).await;
         assert_eq!(r.out.text, "done");
         assert_eq!(r.seen, [0, 1], "finished before turn 3 began");
         let methods = r.methods();
@@ -4812,16 +4838,14 @@ mod tests {
 
     #[tokio::test]
     async fn no_background_fold_when_it_would_gain_little() {
-        // Two small turns, then one 4.6K output brings turn 4 into the band.
+        // Two small turns, then one 6.2K output brings turn 4 into the band.
         // There is something to fold, but a fold must keep that output (it is
         // the newest turn): it would gain under a tenth of the window, for a
-        // cache miss, so none starts. Turn 4's tool call would have given a
-        // started fold time to reach the model. (By turn 5 the output is no
-        // longer the newest, and a fold is worth it.)
+        // cache miss, so none starts.
         let replies = vec![
             log_reply("s1", 10, 0),
             log_reply("s2", 10, 0),
-            log_reply("big", 4_600, 0),
+            log_reply("big", 6_200, 0),
             log_reply("small", 10, 0),
             done_reply(),
         ];
@@ -4837,10 +4861,10 @@ mod tests {
 
     #[tokio::test]
     async fn at_the_trigger_a_running_background_fold_is_waited_for() {
-        // The fold is answered a tool call later; meanwhile one pad crosses
+        // The fold is answered a tool call later; meanwhile two pads cross
         // the trigger. The fold has a head start, so it is waited for and
         // spliced (it lands low enough), not redone.
-        let r = dyn_run(vec![now_call("c1", 9), now_call("c2", 1), done_reply()], 10_000, false, FoldScript::after_tools(MEMORY, 1)).await;
+        let r = dyn_run(vec![now_call("c1", 12), now_call("c2", 2), done_reply()], 10_000, false, FoldScript::after_tools(MEMORY, 1)).await;
         assert_eq!(r.out.text, "done");
         assert_eq!(r.folds, 1);
         assert_eq!(r.methods(), ["lived (background, awaited)"]);
@@ -4850,7 +4874,7 @@ mod tests {
     async fn a_failed_background_fold_is_not_restarted_every_turn() {
         // Every fold fails. In the band for several turns (never reaching
         // the trigger), only one background fold is tried.
-        let mut replies = vec![now_call("c1", 9)];
+        let mut replies = vec![now_call("c1", 12)];
         replies.extend((2..8).map(|n| now_call(&format!("c{n}"), 0)));
         replies.push(done_reply());
         let r = dyn_run(replies, 10_000, false, FoldScript::failing()).await;
@@ -4866,7 +4890,7 @@ mod tests {
         // Finished before turn 3 (step 1 takes it), refused for the eight
         // pads that arrived; the fresh fold fails, so it stands in.
         let script = FoldScript { ok_first: 1, ..FoldScript::ok(MEMORY) };
-        let r = dyn_run(vec![now_call("c1", 9), now_call("c2", 8), done_reply()], 10_000, false, script).await;
+        let r = dyn_run(vec![now_call("c1", 12), now_call("c2", 8), done_reply()], 10_000, false, script).await;
         assert_eq!(r.out.text, "done");
         assert_eq!(r.seen, [0, 1], "finished before turn 3 began");
         assert_eq!(r.methods(), ["lived (stand-in)"]);
@@ -4876,27 +4900,28 @@ mod tests {
     #[tokio::test]
     async fn a_refused_background_fold_stands_in_when_the_fresh_fold_fails() {
         let script = FoldScript { ok_first: 1, ..FoldScript::after_tools(MEMORY, 1) };
-        let r = dyn_run(vec![now_call("c1", 9), now_call("c2", 8), done_reply()], 10_000, false, script).await;
+        let r = dyn_run(vec![now_call("c1", 12), now_call("c2", 8), done_reply()], 10_000, false, script).await;
         assert_eq!(r.out.text, "done");
         assert_eq!(r.methods(), ["lived (stand-in)"], "the refused splice stands in");
         assert!(r.noticed("改用背景先整理好的記憶"));
     }
 
-    // Window 100,000: start 40,000, trigger 50,000, target 22,000; slimming
-    // alone is enough in the band when it gets to 31,000.
+    // Window 100,000: start 58,000, trigger 70,000, target 35,000; slimming
+    // alone is enough in the band when it gets to 46,500.
 
     #[tokio::test]
     async fn in_the_band_slimming_old_outputs_replaces_a_fold_when_it_gets_far_enough() {
-        // Pads and two 12K outputs, then small ones, reach ~40K; slimming
-        // the old big ones lands near 17K.
+        // Pads and two 18K outputs, then six small ones, reach ~60K; slimming
+        // the old big ones lands near 28K.
         let replies = vec![
-            log_reply("b1", 12_000, 10),
-            log_reply("b2", 12_000, 0),
-            log_reply("s3", 2_000, 0),
-            log_reply("s4", 2_000, 0),
-            log_reply("s5", 2_000, 0),
-            log_reply("s6", 2_000, 0),
+            log_reply("b1", 18_000, 10),
+            log_reply("b2", 18_000, 0),
+            log_reply("s3", 3_000, 0),
+            log_reply("s4", 3_000, 0),
+            log_reply("s5", 3_000, 0),
+            log_reply("s6", 3_000, 0),
             log_reply("s7", 3_000, 0),
+            log_reply("s8", 4_000, 0),
             done_reply(),
         ];
         let r = dyn_run(replies, 100_000, true, FoldScript::ok(MEMORY)).await;
@@ -4905,16 +4930,15 @@ mod tests {
         assert_eq!(r.methods(), ["trim-outputs"]);
         let last = r.calls.last().unwrap();
         assert!(compact::previous_memory(&last.input).is_none(), "every turn is still there");
-        assert_eq!(last.input.iter().filter(|i| i["type"] == "function_call").count(), 7);
+        assert_eq!(last.input.iter().filter(|i| i["type"] == "function_call").count(), 8);
     }
 
     #[tokio::test]
     async fn in_the_band_slimming_that_stops_short_of_halfway_leaves_it_to_a_background_fold() {
-        // 25K of pads and an 8K output (~33K), then four parallel 2K outputs
-        // reach ~41K, in the band. Slimming the old 8K one would land at
-        // ~34K: below the start point, but short of halfway to the target
-        // (31K). Not worth a cache miss on its own: a fold runs instead.
-        let replies = vec![log_reply("b1", 8_000, 50), parallel_logs("p2", 4, 2_000), log_reply("s3", 10, 0), done_reply()];
+        // 36K of pads and a 12K output (~48K), then six parallel 2K outputs
+        // reach ~60K, in the band. Slimming the old 12K one lands near ~50K:
+        // below the start point, but short of halfway to the target (46.5K).
+        let replies = vec![log_reply("b1", 12_000, 72), parallel_logs("p2", 6, 2_000), log_reply("s3", 10, 0), done_reply()];
         let r = dyn_run(replies, 100_000, true, FoldScript::ok(MEMORY)).await;
         assert_eq!(r.out.text, "done");
         assert_eq!(r.methods(), ["lived (dynamic)"]);
@@ -4922,12 +4946,11 @@ mod tests {
 
     #[tokio::test]
     async fn at_the_trigger_slimming_below_the_start_point_beats_a_blocking_fold() {
-        // 25K of pads and a 12K output (~37K, under the start point), then
-        // five parallel 3K outputs jump past the trigger. Slimming the old
-        // ones lands at ~38.7K: not far enough to stand for a fold in the
-        // band, but below the start point; with no background fold to wait
-        // for, that beats a blocking fold now.
-        let replies = vec![log_reply("b1", 12_000, 50), parallel_logs("p2", 5, 3_000), done_reply()];
+        // 34K of pads and an 18K output (~52K, under the start point), then
+        // seven parallel 3K outputs jump past the trigger (~73K). Slimming
+        // old outputs lands near ~56K: below the start point (58K), beating
+        // a blocking fold.
+        let replies = vec![log_reply("b1", 18_000, 68), parallel_logs("p2", 7, 3_000), done_reply()];
         let r = dyn_run(replies, 100_000, true, FoldScript::ok(MEMORY)).await;
         assert_eq!(r.out.text, "done");
         assert_eq!(r.folds, 0, "no model fold");
@@ -4936,17 +4959,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_compaction_during_backoff_ends_the_backoff() {
-        // 25K of pads and an 8K output (~33K), then a 20K output jumps past
-        // the trigger with nothing old enough to slim: a blocking fold runs
-        // and fails, which sets the backoff. Four parallel calls then push
-        // the big outputs out of the newest four, slimming them lands far
-        // enough while the backoff is on, and that ends it: back in the band,
-        // a background fold starts.
+        // 34K of pads and a 12K output (~46K), then a 26K output jumps past
+        // the trigger (~72K) with nothing old enough to slim: a blocking fold
+        // runs and fails, setting the backoff. Six parallel calls then push
+        // the big outputs out of the newest six; slimming them lands far
+        // enough while backoff is on, ending it so a background fold starts
+        // once back in the band.
         let replies = vec![
-            log_reply("b1", 8_000, 50),
-            log_reply("b2", 20_000, 0),
-            parallel_logs("p3", 4, 500),
-            log_reply("s4", 13_000, 0),
+            log_reply("b1", 12_000, 68),
+            log_reply("b2", 26_000, 0),
+            parallel_logs("p3", 6, 500),
+            log_reply("s4", 20_000, 0),
             log_reply("s5", 500, 0),
             done_reply(),
         ];
@@ -5108,7 +5131,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             usage: CacheUsage {
-                input_tokens: 6_000,
+                input_tokens: 7_500,
                 cached_tokens: 0, output_tokens: 0,
             },
             output_items: vec![

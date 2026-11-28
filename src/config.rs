@@ -65,11 +65,15 @@ impl Default for ProviderConfig {
 }
 
 impl ProviderConfig {
-    pub fn load() -> Self {
-        let mut cfg = groka_dir()
+    pub fn load_saved() -> Self {
+        groka_dir()
             .ok()
             .map(|d| load_at(&d))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::load_saved();
         overlay_from_vars(&mut cfg, |k| std::env::var(k).ok());
         cfg
     }
@@ -134,7 +138,20 @@ impl ProviderConfig {
             m
         };
         if Self::looks_like_grok(m) {
-            ProviderKind::Xai
+            // If the user explicitly configured an OpenAI-compat endpoint to
+            // serve Grok (e.g. https://api.x.ai/v1 with an API key, or OpenAI
+            // mode whose primary model is grok-*), honor it instead of forcing
+            // xAI OAuth. Mixed mode (local Qwen + xAI OAuth Grok) still routes
+            // grok-* to xAI.
+            if self.kind.is_openai()
+                && self.has_endpoint()
+                && (Self::looks_like_grok(self.model.trim())
+                    || self.base_url.to_ascii_lowercase().contains("api.x.ai"))
+            {
+                ProviderKind::Openai
+            } else {
+                ProviderKind::Xai
+            }
         } else if self.has_endpoint() || self.kind.is_openai() {
             ProviderKind::Openai
         } else {

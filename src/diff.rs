@@ -273,8 +273,8 @@ pub struct Applied {
 /// lines; header line numbers only break ties. With `loose`, lines may also
 /// match ignoring trailing whitespace, then indentation.
 pub fn apply_patch(original: &str, patch: &str, loose: bool) -> Result<Applied> {
-    if patch.len() > MAX_DIFF_BYTES * 8 {
-        return Err(Error::Tool("diff is larger than 256KiB".into()));
+    if patch.len() > 2 * 1024 * 1024 {
+        return Err(Error::Tool("diff is larger than 2MiB".into()));
     }
     let mut file = split_text(original);
     let hunks = parse_hunks(patch)?;
@@ -621,12 +621,15 @@ pub fn git_file_changes(workspace: &Path) -> Vec<Value> {
 
 fn porcelain_path(raw: &str) -> String {
     let s = raw.trim().replace('\\', "/");
-    if let Some(rest) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        rest.to_string()
-    } else if let Some((left, _)) = s.split_once(" -> ") {
-        left.trim().to_string()
+    let chosen = if let Some((_, right)) = s.split_once(" -> ") {
+        right.trim()
     } else {
-        s
+        s.as_str()
+    };
+    if let Some(rest) = chosen.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        rest.to_string()
+    } else {
+        chosen.to_string()
     }
 }
 

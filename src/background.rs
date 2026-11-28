@@ -317,9 +317,8 @@ impl BackgroundHub {
                 }
             },
         };
-        let replacing_dead = inner.slots.get(&name).is_some_and(|s| !s.alive);
         let alive = inner.slots.values().filter(|s| s.alive).count();
-        if alive >= MAX_BACKGROUNDS && !replacing_dead {
+        if alive >= MAX_BACKGROUNDS {
             return Err(Error::Tool(format!(
                 "run_background blocked: max {MAX_BACKGROUNDS} processes"
             )));
@@ -419,15 +418,26 @@ async fn pump_lines<R: tokio::io::AsyncRead + Unpin + Send>(
     let Some(pipe) = pipe else {
         return;
     };
-    let mut lines = BufReader::new(pipe).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        hub.push_line(&name, format!("{stream} {line}"));
-        sink.emit(&AgentEvent::BackgroundOutput {
-            meta: hub.meta(),
-            name: name.clone(),
-            stream: stream.to_string(),
-            text: line,
-        });
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+                    buf.pop();
+                }
+                let line = crate::shellrt::decode_output(&buf);
+                hub.push_line(&name, format!("{stream} {line}"));
+                sink.emit(&AgentEvent::BackgroundOutput {
+                    meta: hub.meta(),
+                    name: name.clone(),
+                    stream: stream.to_string(),
+                    text: line,
+                });
+            }
+        }
     }
 }
 

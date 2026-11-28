@@ -304,7 +304,7 @@ impl XaiOauthProvider {
             &std::env::var("GROKA_XAI_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE.into()),
         )?;
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(300))
             .build()?;
         Ok(Self {
             auth_path,
@@ -525,6 +525,7 @@ impl XaiOauthProvider {
             return parse_response_body(&body);
         }
         let mut stream = resp.bytes_stream();
+        let mut decoder = Utf8StreamDecoder::default();
         let mut buf = String::new();
         let mut parser = SseParser::new();
         loop {
@@ -538,10 +539,14 @@ impl XaiOauthProvider {
                     ));
                 }
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            decoder.push(&chunk, &mut buf);
             while let Some(block) = take_sse_block(&mut buf) {
                 parser.feed(&block, on_text, on_server, on_reasoning)?;
             }
+        }
+        decoder.finish(&mut buf);
+        while let Some(block) = take_sse_block(&mut buf) {
+            parser.feed(&block, on_text, on_server, on_reasoning)?;
         }
         if !buf.trim().is_empty() {
             parser.feed(&buf, on_text, on_server, on_reasoning)?;
@@ -614,6 +619,11 @@ impl AnyProvider {
                     resolved.clone()
                 }),
             )?;
+            if cfg.route_for(&resolved).is_openai()
+                && crate::config::ProviderConfig::looks_like_grok(&resolved)
+            {
+                return Ok(Self::Openai(openai));
+            }
             // The xAI side never rejects here; a Grok request without a login
             // fails at call time with the auth error, which is the right hint.
             return match auth::default_auth_path()
@@ -776,9 +786,7 @@ fn stream_fallback_ok(err: &Error) -> bool {
         return false;
     }
     let s = err.to_string().to_ascii_lowercase();
-    s.contains("http 400")
-        || s.contains("http 415")
-        || s.contains("http 404")
+    s.contains("http 415")
         || s.contains("stream ended")
         || s.contains("stream idle")
         || s.contains("non-json")
@@ -816,6 +824,49 @@ impl SseParser {
     fn finish(self) -> Result<CompleteResponse> {
         self.completed
             .ok_or_else(|| Error::Provider("stream ended without response.completed".into()))
+    }
+}
+
+/// Incrementally decodes UTF-8 stream chunks so multi-byte characters split
+/// across TCP packet boundaries are preserved instead of turning into U+FFFD.
+#[derive(Default)]
+pub(crate) struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub(crate) fn push(&mut self, chunk: &[u8], out: &mut String) {
+        self.pending.extend_from_slice(chunk);
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let good = e.valid_up_to();
+                    if good > 0 {
+                        out.push_str(std::str::from_utf8(&self.pending[..good]).unwrap());
+                        self.pending.drain(..good);
+                    }
+                    match e.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..bad_len);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut String) {
+        if !self.pending.is_empty() {
+            out.push_str(&String::from_utf8_lossy(&self.pending));
+            self.pending.clear();
+        }
     }
 }
 
@@ -1816,5 +1867,18 @@ mod tests {
             !p.grok_request(""),
             "empty request model follows the main model (Qwen)"
         );
+    }
+
+    #[test]
+    fn utf8_stream_decoder_reassembles_split_multibyte_chars() {
+        let sample = "你好世界🚀done";
+        let bytes = sample.as_bytes();
+        let mut dec = Utf8StreamDecoder::default();
+        let mut out = String::new();
+        for b in bytes {
+            dec.push(std::slice::from_ref(b), &mut out);
+        }
+        dec.finish(&mut out);
+        assert_eq!(out, sample);
     }
 }

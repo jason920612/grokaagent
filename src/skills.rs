@@ -250,17 +250,21 @@ impl SkillStore {
     }
 
     pub fn read_enabled(&self, workspace: &Path, name: &str) -> Result<(Skill, String)> {
-        let name = normalize_name(name)?;
+        let raw = name.trim();
+        if raw.is_empty() {
+            return Err(Error::Tool("skill name is required".into()));
+        }
+        let norm = normalize_name(raw).ok();
         let mut found = self
             .scan(workspace)
             .into_iter()
-            .filter(|s| s.enabled && s.name == name)
+            .filter(|s| s.enabled && skill_name_matches(&s.name, raw, norm.as_deref()))
             .collect::<Vec<_>>();
         found.sort_by_key(|s| s.origin);
         let skill = found
             .into_iter()
             .next()
-            .ok_or_else(|| Error::Tool(format!("skill not found or disabled: {name}")))?;
+            .ok_or_else(|| Error::Tool(format!("skill not found or disabled: {raw}")))?;
         let body = read_skill_file(&skill.path)?;
         Ok((skill, body))
     }
@@ -517,6 +521,12 @@ fn normalize_name(name: &str) -> Result<String> {
     Ok(name)
 }
 
+fn skill_name_matches(skill_name: &str, raw_query: &str, norm_query: Option<&str>) -> bool {
+    skill_name == raw_query
+        || skill_name.eq_ignore_ascii_case(raw_query)
+        || norm_query.is_some_and(|nq| normalize_name(skill_name).ok().as_deref() == Some(nq))
+}
+
 fn ensure_frontmatter(name: &str, body: &str) -> String {
     if split_frontmatter(body).is_some() {
         return body.to_string();
@@ -637,15 +647,18 @@ impl SkillTool {
                 .to_string())
             }
             "delete" => {
-                let name = req_name(args)?;
-                let name = normalize_name(name)?;
+                let raw = req_name(args)?;
+                let norm = normalize_name(raw).ok();
                 let id = self.with_store(|s| {
                     let hit = s
                         .scan(&self.workspace)
                         .into_iter()
-                        .find(|sk| sk.origin.owned() && sk.name == name)
+                        .find(|sk| {
+                            sk.origin.owned()
+                                && skill_name_matches(&sk.name, raw, norm.as_deref())
+                        })
                         .ok_or_else(|| {
-                            Error::Tool(format!("no grokaagent-owned skill named {name}"))
+                            Error::Tool(format!("no grokaagent-owned skill named {raw}"))
                         })?;
                     let id = hit.id.clone();
                     s.delete_owned(&self.workspace, &id)?;
@@ -855,5 +868,32 @@ mod tests {
         );
         let (_s, body) = store.read_enabled(ws.path(), "dup").unwrap();
         assert!(body.contains("GROKA"), "{body}");
+    }
+
+    #[test]
+    fn reads_and_deletes_uppercase_and_underscore_skills() {
+        let (groka, home, mut store) = store();
+        let ws = tempfile::tempdir().unwrap();
+        store.set_import_claude(true).unwrap();
+        write_skill(
+            &home.path().join(".claude").join("skills"),
+            "My_Deploy",
+            "---\nname: My_Deploy\ndescription: imported with caps and underscore\n---\nDEPLOY\n",
+        );
+        let (_s, body) = store.read_enabled(ws.path(), "My_Deploy").unwrap();
+        assert!(body.contains("DEPLOY"), "{body}");
+        let (_s, body2) = store.read_enabled(ws.path(), "my-deploy").unwrap();
+        assert!(body2.contains("DEPLOY"), "{body2}");
+
+        write_skill(
+            groka.path(),
+            "Local_Task",
+            "---\nname: Local_Task\ndescription: owned with caps\n---\nLOCAL\n",
+        );
+        let tool = SkillTool::new(Arc::new(Mutex::new(store)), ws.path().to_path_buf());
+        let deleted = tool
+            .call_sync(&json!({"action": "delete", "name": "Local_Task"}))
+            .unwrap();
+        assert!(deleted.contains("Local_Task"), "{deleted}");
     }
 }

@@ -34,22 +34,22 @@ use crate::error::{Error, Result};
 use crate::provider::{CompleteRequest, Provider, ReasoningEffort};
 use crate::tools::ToolSpec;
 
-pub const TRIGGER_RATIO: f32 = 0.5;
-pub const TAIL_RATIO: f32 = 0.2;
-pub const FOLD_INPUT_RATIO: f32 = 0.75;
-pub const HARD_RATIO: f32 = 0.9;
+pub const TRIGGER_RATIO: f32 = 0.70;
+pub const TAIL_RATIO: f32 = 0.28;
+pub const FOLD_INPUT_RATIO: f32 = 0.82;
+pub const HARD_RATIO: f32 = 0.90;
 /// Aim for this much of the window right after a fold (instructions, tools,
-/// memory and tail together). Low, so a fold buys a long stretch of work:
-/// every fold costs the prompt cache one miss, wherever it lands.
-pub const AFTER_RATIO: f32 = 0.22;
+/// memory and tail together). Low enough to buy a long stretch of cache hits
+/// before the next fold, without discarding half the context window.
+pub const AFTER_RATIO: f32 = 0.35;
 /// The user's own earlier messages, kept verbatim through folds.
 pub const USER_RATIO: f32 = 0.08;
 const USER_TOKENS_MAX: u32 = 20_000;
 /// Start folding in a background task here; the work goes on, and the fold
 /// is spliced in as soon as it is ready (the trigger is the backstop).
-pub const PREFOLD_RATIO: f32 = 0.40;
+pub const PREFOLD_RATIO: f32 = 0.58;
 /// Old tool outputs are slimmed before any model fold; the newest few stay.
-const KEEP_RECENT_OUTPUTS: usize = 4;
+const KEEP_RECENT_OUTPUTS: usize = 6;
 /// A fold needs at least this many old items besides a previous memory.
 pub const MIN_HEAD_ITEMS: usize = 2;
 
@@ -64,8 +64,8 @@ pub const DEFAULT_WINDOW: u32 = 128_000;
 const GOAL_CHARS: usize = 6_000;
 const MIN_MEMORY_CHARS: usize = 40;
 /// Tool outputs longer than this are trimmed when a head must be slimmed.
-const SLIM_OUTPUT_CHARS: usize = 4_000;
-const SLIM_TEXT_CHARS: usize = 12_000;
+const SLIM_OUTPUT_CHARS: usize = 8_000;
+const SLIM_TEXT_CHARS: usize = 16_000;
 const VISION_ESTIMATE_TOKENS: u32 = 1024;
 /// Model calls per fold (or per chunk) before the fold gives up.
 pub const FOLD_ATTEMPTS: u32 = 3;
@@ -134,8 +134,10 @@ impl Budget {
     /// The tail budget once fixed costs (instructions, tool schemas) and
     /// the memory are counted, so a fold lands near [`AFTER_RATIO`].
     pub fn with_fixed(mut self, fixed: u32) -> Self {
-        let room = self.after.saturating_sub(fixed.saturating_add(self.memory).saturating_add(self.user));
-        self.tail = self.tail.min(room).max(self.window / 20).max(1);
+        // Reserve memory plus half of the max user budget (avoid crushing the
+        // tail on 32K–128K windows when user messages are short).
+        let room = self.after.saturating_sub(fixed.saturating_add(self.memory).saturating_add(self.user / 2));
+        self.tail = self.tail.min(room).max(self.window / 10).max(1);
         self
     }
 
@@ -147,6 +149,7 @@ impl Budget {
         self.after = f(self.after);
         self.tail = f(self.tail).max(1);
         self.fold_input = f(self.fold_input);
+        self.hard = f(self.hard).max(1);
         self.memory = f(self.memory);
         self.user = f(self.user);
         self
@@ -281,7 +284,7 @@ fn has_mark(text: &str) -> bool {
 }
 
 /// A long-term memory block (this design's or the previous one's).
-fn is_memory(item: &Value) -> bool {
+pub(crate) fn is_memory(item: &Value) -> bool {
     is_user(item) && has_mark(&item_text(item))
 }
 
@@ -571,6 +574,39 @@ pub fn original_request(history: &[Value], goal: &str) -> String {
         .unwrap_or_else(|| if crate::task::is_kick(goal) { String::new() } else { clip_goal(goal) })
 }
 
+/// Keep head + tail of `text` fitting within `cap_tokens` estimated tokens
+/// (4 ASCII chars ≈ 1 token, non-ASCII ≈ 1 token).
+fn clip_text_to_tokens(text: &str, cap_tokens: u32, marker: &str) -> String {
+    if text_tokens(text) <= cap_tokens {
+        return text.to_string();
+    }
+    let half_budget = (cap_tokens.saturating_sub(text_tokens(marker) + 4) / 2).max(16);
+    let chars: Vec<char> = text.chars().collect();
+    let take_budget = |iter: &mut dyn Iterator<Item = char>, budget: u32| -> usize {
+        let (mut ascii, mut other, mut count) = (0u32, 0u32, 0usize);
+        for c in iter {
+            if c.is_ascii() {
+                ascii += 1;
+            } else {
+                other += 1;
+            }
+            if ascii / 4 + other > budget {
+                break;
+            }
+            count += 1;
+        }
+        count
+    };
+    let head_n = take_budget(&mut chars.iter().copied(), half_budget);
+    let tail_n = take_budget(&mut chars.iter().rev().copied(), half_budget);
+    if head_n + tail_n >= chars.len() {
+        return text.to_string();
+    }
+    let head: String = chars[..head_n].iter().collect();
+    let tail: String = chars[chars.len() - tail_n..].iter().collect();
+    format!("{head}\n{marker}\n{tail}")
+}
+
 /// The user's own messages from `head`, verbatim, newest first within
 /// `budget` tokens (the oldest kept one may be clipped), returned oldest
 /// first. Images are dropped; system notices are not the user.
@@ -589,14 +625,10 @@ pub fn keep_user_words(head: &[Value], budget: u32) -> Vec<Value> {
         }
         let room = budget.saturating_sub(used);
         if room >= 200 {
-            // Characters ≤ tokens for any script, so `room` chars fit.
             let text = item_text(&item);
-            let n = text.chars().count();
-            let keep = (room as usize).saturating_sub(40);
-            if keep > 0 && n > keep {
-                let head: String = text.chars().take(keep / 2).collect();
-                let tail: String = text.chars().skip(n - keep / 2).collect();
-                kept.push(json!({"role": "user", "content": format!("{head}\n[… middle of this message trimmed to fit …]\n{tail}")}));
+            let clipped = clip_text_to_tokens(&text, room.saturating_sub(12), "[… middle of this message trimmed to fit …]");
+            if clipped != text {
+                kept.push(json!({"role": "user", "content": clipped}));
             }
         }
         break;
@@ -777,12 +809,16 @@ pub fn fold_input(head: &[Value], goal: &str) -> Vec<Value> {
     input
 }
 
-/// Trim huge tool outputs and pasted texts, drop images: what a fold needs
-/// to see of an oversized head.
+/// Trim huge tool outputs, pasted texts, and over-long plain-text reasoning,
+/// drop images: what a fold needs to see of an oversized head.
 pub fn slim_items(items: &[Value]) -> Vec<Value> {
     let mut out = items.to_vec();
     crate::vision::strip_attached_images(&mut out);
     for item in &mut out {
+        if item_type(item) == "reasoning" {
+            *item = clip_reasoning(item, KEPT_REASONING_TOKENS);
+            continue;
+        }
         let limit = if item_type(item) == "function_call_output" {
             SLIM_OUTPUT_CHARS
         } else if is_memory(item) {
@@ -852,18 +888,19 @@ mod agent_tests {
         let mut items = vec![json!({"role": "user", "content": "check the layout"})];
         items.push(json!({"type": "function_call", "call_id": "old", "name": "cat", "arguments": "{}"}));
         items.push(json!({"type": "function_call_output", "call_id": "old", "output": big}));
-        // One parallel batch: the screenshot is the fifth-newest output.
+        // One parallel batch: the screenshot is past KEEP_RECENT_OUTPUTS (7th-newest).
         items.push(json!({"type": "function_call", "call_id": "img", "name": "read_image", "arguments": "{}"}));
-        for id in ["a", "b", "c", "d"] {
+        for id in ["a", "b", "c", "d", "e", "f"] {
             items.push(json!({"type": "function_call", "call_id": id, "name": "cat", "arguments": "{}"}));
         }
+        let img_idx = items.len();
         items.push(crate::vision::function_call_output("img", "{\"path\":\"p.jpg\",\"attach_image\":true}", Some("data:image/jpeg;base64,abc")));
-        for id in ["a", "b", "c", "d"] {
+        for id in ["a", "b", "c", "d", "e", "f"] {
             items.push(json!({"type": "function_call_output", "call_id": id, "output": "ok"}));
         }
         let trimmed = trim_old_outputs(&items, KEEP_RECENT_OUTPUTS).expect("the big old output is slimmed");
-        assert!(item_text(&trimmed[2]).len() < 6_000);
-        assert_eq!(trimmed[8], items[8], "the image output is untouched");
+        assert!(item_text(&trimmed[2]).len() < 9_000);
+        assert_eq!(trimmed[img_idx], items[img_idx], "the image output is untouched");
         assert!(crate::vision::input_has_image(&trimmed));
         let t = trim_fold(&items, 0, u32::MAX).unwrap();
         assert!(crate::vision::input_has_image(&t.items));
@@ -1157,7 +1194,7 @@ fn splice(memory: Memory, users: Vec<Value>, dropped: usize, tail: &[Value], met
 /// Plain-text reasoning kept in the tail after a fold, at most. A single
 /// thinking block can run past 10K tokens and is resent with its tool call
 /// (DeepSeek); kept whole it can leave a fold above the trigger.
-const KEPT_REASONING_TOKENS: u32 = 1_500;
+const KEPT_REASONING_TOKENS: u32 = 4_000;
 
 /// `item` with an over-long plain-text reasoning summary cut to its start
 /// and end. Encrypted reasoning (xAI) is left as it is.
@@ -1168,20 +1205,13 @@ fn clip_reasoning(item: &Value, cap: u32) -> Value {
     let Some(parts) = item.get("summary").and_then(Value::as_array) else {
         return item.clone();
     };
-    let text: String = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("
-");
+    let text: String = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
     if text_tokens(&text) <= cap {
         return item.clone();
     }
-    // Characters ≤ tokens for any script, so `cap` characters fit.
-    let chars: Vec<char> = text.chars().collect();
-    let half = (cap as usize / 2).max(1);
-    let head: String = chars[..half].iter().collect();
-    let tail: String = chars[chars.len() - half..].iter().collect();
+    let clipped = clip_text_to_tokens(&text, cap, "[… middle of this reasoning trimmed …]");
     let mut out = item.clone();
-    out["summary"] = json!([{"type": "summary_text", "text": format!("{head}
-[… middle of this reasoning trimmed …]
-{tail}")}]);
+    out["summary"] = json!([{"type": "summary_text", "text": clipped}]);
     out
 }
 
@@ -1253,12 +1283,12 @@ mod tests {
         assert_eq!(format_window(262 * 1024), "262K");
         assert_eq!(context_window("grok-4.7"), 500_000);
         let b = Budget::new(500_000);
-        assert_eq!((b.trigger, b.tail, b.fold_input, b.hard), (250_000, 100_000, 375_000, 450_000));
+        assert_eq!((b.trigger, b.tail, b.fold_input, b.hard), (350_000, 140_000, 410_000, 450_000));
         // 32K window with 7K of instructions + tools: the tail shrinks toward
-        // the fold target (never below a twentieth of the window).
+        // the fold target (never below a tenth of the window).
         let small = Budget::new(32 * 1024).with_fixed(7_000);
-        assert!(small.tail <= 32 * 1024 * 35 / 100 - 7_000 - 2_500, "{}", small.tail);
-        assert!(small.tail >= 32 * 1024 / 20);
+        assert!(small.tail <= 32 * 1024 * 28 / 100, "{}", small.tail);
+        assert!(small.tail >= 32 * 1024 / 10, "{}", small.tail);
     }
 
     #[test]
@@ -1293,7 +1323,7 @@ mod tests {
         // DeepSeek's responses: reasoning, a short message, then the calls.
         let think = |n: usize| json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": format!("plan {n} {}", "think ".repeat(300))}]});
         let mut items = vec![user("build it")];
-        for i in 0..8 {
+        for i in 0..12 {
             items.push(think(i));
             items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": format!("step {i}")}]}));
             items.push(call(&format!("c{i}"), "{}"));
@@ -1443,6 +1473,7 @@ mod tests {
         let clipped = clip_reasoning(&long, 1_500);
         let text = clipped["summary"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("START") && text.ends_with("END") && text.contains("trimmed"), "{}", &text[..80]);
+        assert!(text.len() > 4_000, "token-based clipping keeps ~4 chars/token for English: {}", text.len());
         assert!(item_tokens(&clipped) <= 1_600, "{}", item_tokens(&clipped));
         let short = json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "brief"}]});
         assert_eq!(clip_reasoning(&short, 1_500), short);
@@ -1450,7 +1481,7 @@ mod tests {
         assert_eq!(clip_reasoning(&sealed, 1_500), sealed, "encrypted reasoning is left alone");
         let call = json!({"type": "function_call", "call_id": "c", "name": "now", "arguments": "{}"});
         let folded = splice(Memory::default(), Vec::new(), 3, &[long, call.clone()], "lived", 1_000);
-        assert!(folded.items.iter().map(item_tokens).sum::<u32>() < 2_500);
+        assert!(folded.items.iter().map(item_tokens).sum::<u32>() < 5_000);
         assert_eq!(folded.items.last().unwrap(), &call);
     }
 
@@ -1463,7 +1494,7 @@ mod tests {
             ]
         };
         let mut history = vec![user("看一下 log")];
-        for n in 0..6 {
+        for n in 0..8 {
             history.extend(big(&format!("c{n}")));
         }
         let all = estimate_tokens("", &history);
@@ -1594,7 +1625,7 @@ Work toward it.", crate::notice::TASK_MODE)),
         }
         let trimmed = trim_old_outputs(&items, 4).expect("two old outputs slimmed");
         let sizes: Vec<usize> = trimmed.iter().filter(|i| item_type(i) == "function_call_output").map(|i| item_text(i).len()).collect();
-        assert!(sizes[0] < 6_000 && sizes[1] < 6_000, "{sizes:?}");
+        assert!(sizes[0] < 9_000 && sizes[1] < 9_000, "{sizes:?}");
         assert!(sizes[2..].iter().all(|&n| n == 20_000), "{sizes:?}");
         assert!(trim_old_outputs(&trimmed, 4).is_none(), "nothing left to slim");
     }
@@ -1602,8 +1633,8 @@ Work toward it.", crate::notice::TASK_MODE)),
     #[test]
     fn small_windows_keep_a_usable_tail() {
         let b = Budget::new(32 * 1024).with_fixed(8_000);
-        assert!(b.tail >= 32 * 1024 / 20);
-        assert_eq!(b.trigger, 16_384);
+        assert!(b.tail >= 32 * 1024 / 10);
+        assert_eq!(b.trigger, ((32 * 1024) as f32 * TRIGGER_RATIO) as u32);
         assert!(b.prefold < b.trigger);
     }
 
@@ -1636,7 +1667,7 @@ Work toward it.", crate::notice::TASK_MODE)),
         let items = slim_items(&[mem.clone(), out("a", &"y".repeat(50_000))]);
         assert_eq!(items[0], mem);
         let o = item_text(&items[1]);
-        assert!(o.len() < 6_000 && o.contains("trimmed for the memory fold"), "{}", o.len());
+        assert!(o.len() < 9_000 && o.contains("trimmed for the memory fold"), "{}", o.len());
     }
 
     #[test]

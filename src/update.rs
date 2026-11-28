@@ -248,6 +248,11 @@ pub async fn fetch_latest(client: &reqwest::Client, repo: &str) -> Result<Releas
 }
 
 async fn download(client: &reqwest::Client, url: &str, max: u64) -> Result<Vec<u8>> {
+    if !url.starts_with("https://") {
+        return Err(Error::Update(format!(
+            "refusing non-https download URL: {url}"
+        )));
+    }
     let res = client.get(url).send().await?;
     if !res.status().is_success() {
         return Err(Error::Update(format!(
@@ -320,12 +325,15 @@ async fn download_and_replace(release: &Release, target: &str) -> Result<Outcome
         )));
     }
     let dest = env::current_exe()?;
+    let _ = UPDATED_EXE.set(dest.clone());
     apply_bytes(&bytes, &dest)?;
     Ok(Outcome::Updated {
         from: current_version().to_string(),
         to: release.version_string(),
     })
 }
+
+static UPDATED_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Always talks to GitHub. Used by `grokaagent update`.
 pub async fn update_now() -> Result<Outcome> {
@@ -379,15 +387,22 @@ pub async fn auto_update() -> Outcome {
             write_stamp();
             outcome
         }
-        Err(e) => Outcome::Skipped {
-            reason: e.to_string(),
-        },
+        Err(e) => {
+            // Avoid stalling every startup for 20s when offline or rate-limited.
+            write_stamp();
+            Outcome::Skipped {
+                reason: e.to_string(),
+            }
+        }
     }
 }
 
 /// Replace this process with the (possibly new) binary. Windows waits on a child.
 pub fn reexec() -> Result<()> {
-    let exe = env::current_exe()?;
+    let exe = match UPDATED_EXE.get() {
+        Some(p) => p.clone(),
+        None => env::current_exe()?,
+    };
     let args: Vec<String> = env::args().skip(1).collect();
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args);

@@ -32,8 +32,9 @@ pub struct Rules {
     pub blank_span: usize,
 }
 
-/// Streamed text and reasoning: a word repeated ~60 times, a sentence ~6.
-pub const TEXT: Rules = Rules { max_period: 512, min_span: 300, min_repeats: 6, blank_span: 2_000 };
+/// Streamed text and reasoning: high enough to avoid false positives on
+/// normal tables, dividers, or code while still catching runaway loops.
+pub const TEXT: Rules = Rules { max_period: 512, min_span: 600, min_repeats: 10, blank_span: 2_000 };
 /// Tool-call arguments legitimately carry repetitive data (fixtures,
 /// tables), so only a flood counts.
 pub const ARGS: Rules = Rules { max_period: 512, min_span: 4_000, min_repeats: 20, blank_span: 8_000 };
@@ -84,11 +85,16 @@ pub fn is_loop(err: &Error) -> bool {
 pub fn find_loop(text: &str, rules: &Rules) -> Option<(String, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
-    // A period that already repeats makes its multiples repeat too; they
-    // cannot pass where it failed, and walking them is the costly part.
-    let mut repeating: Vec<usize> = Vec::new();
+    // If period `q` repeats over a suffix of length `s`, then any multiple
+    // `p = m * q` with `p <= s` cannot exceed span `s` (nor repeats of `q`),
+    // so we can skip it safely. A tiny partial match like `\n\n` (q=1, s=2)
+    // only covers `p <= 2` and no longer hides longer multi-char loops.
+    let mut repeating: Vec<(usize, usize)> = Vec::new();
     for p in 1..=rules.max_period.min(n / 2) {
-        if repeating.iter().any(|q| p % q == 0) {
+        if chars[n - 1] != chars[n - 1 - p] {
+            continue;
+        }
+        if repeating.iter().any(|&(q, s)| p % q == 0 && p <= s) {
             continue;
         }
         // Walk back while each char equals the one a period earlier.
@@ -99,7 +105,7 @@ pub fn find_loop(text: &str, rules: &Rules) -> Option<(String, usize)> {
         let span = k + p;
         let repeats = span / p;
         if repeats >= 2 {
-            repeating.push(p);
+            repeating.push((p, span));
         }
         let unit: String = chars[n - p..].iter().collect();
         let need = if unit.trim().is_empty() {
@@ -134,7 +140,11 @@ impl Context {
                 continue;
             }
             let role = item.get("role").and_then(serde_json::Value::as_str);
-            if role == Some("user") && latest_user.is_none() && !text.starts_with('[') {
+            if role == Some("user")
+                && latest_user.is_none()
+                && !crate::notice::is_harness(&text)
+                && !crate::compact::is_memory(item)
+            {
                 latest_user = Some(text.clone());
             }
             if role == Some("user") || item.get("output").is_some() {
@@ -341,17 +351,20 @@ mod tests {
 
     #[test]
     fn catches_char_word_and_sentence_loops() {
-        let char_loop = format!("Let me think{}", "a".repeat(400));
+        let char_loop = format!("Let me think{}", "a".repeat(700));
         assert_eq!(find_loop(&char_loop, &TEXT).unwrap().0, "a");
-        let word_loop = format!("Hmm. {}", "wait, ".repeat(80));
+        let word_loop = format!("Hmm. {}", "wait, ".repeat(120));
         assert_eq!(find_loop(&word_loop, &TEXT).unwrap().0.trim(), "wait,");
-        let zh_loop = format!("好的，{}", "我再檢查一次。".repeat(60));
+        let zh_loop = format!("好的，{}", "我再檢查一次。".repeat(100));
         assert!(find_loop(&zh_loop, &TEXT).is_some());
         let sentence = "The function returns the parsed value and closes the file handle. ";
-        let sentence_loop = format!("Summary: {}", sentence.repeat(8));
+        let sentence_loop = format!("Summary: {}", sentence.repeat(12));
         let (unit, repeats) = find_loop(&sentence_loop, &TEXT).unwrap();
         assert_eq!(unit, sentence);
-        assert!(repeats >= 6);
+        assert!(repeats >= 10);
+        // Trailing doubled chars ("\n\n", "..") must not hide a multi-char loop.
+        let newline_loop = "retry step\n\n".repeat(80);
+        assert_eq!(find_loop(&newline_loop, &TEXT).unwrap().0, "retry step\n\n");
     }
 
     #[test]

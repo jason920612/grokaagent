@@ -252,19 +252,26 @@ impl Nursery {
         });
     }
 
-    /// The session's configured child model, or this nursery's parent model.
+    /// The session's configured child model, or live parent model, or initial model.
     fn default_child_model(&self) -> String {
+        if let Some(k) = self.knobs.as_ref() {
+            let guard = k.lock().unwrap_or_else(|e| e.into_inner());
+            let child = guard.child_model.trim();
+            if !child.is_empty() {
+                return child.to_string();
+            }
+            let live = guard.model.trim();
+            if !live.is_empty() {
+                return live.to_string();
+            }
+        }
+        self.model.clone()
+    }
+
+    fn child_reasoning(&self) -> Option<crate::provider::ReasoningEffort> {
         self.knobs
             .as_ref()
-            .map(|k| {
-                k.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .child_model
-                    .trim()
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.model.clone())
+            .map(|k| k.lock().unwrap_or_else(|e| e.into_inner()).reasoning_effort)
     }
 
     pub fn child_names(&self) -> Vec<String> {
@@ -357,6 +364,9 @@ impl Nursery {
         }
         if self.child_search() {
             cmd.arg("--search");
+        }
+        if let Some(effort) = self.child_reasoning() {
+            cmd.arg("--reasoning").arg(effort.as_str());
         }
         // The child holds the read end of stdin: if this process dies, the
         // pipe closes and the child exits instead of running on unseen.
@@ -480,7 +490,34 @@ impl Nursery {
         // `unknown` locks the map itself, so it runs after the guard is gone.
         let (origin, was) = found.ok_or_else(|| self.unknown(&name))?;
         self.emit_message(sink, &self.agent_name, &name, text);
-        let task = self.client.send_text(&origin, text, None).await?;
+        let task = match self.client.send_text(&origin, text, None).await {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(entry) = self.shared.kids().get_mut(&name) {
+                    entry.state = was;
+                }
+                self.shared.changed.notify_waiters();
+                return Err(e);
+            }
+        };
+        if crate::a2a::task_state(&task) == crate::a2a::TASK_FAILED {
+            if let Some(entry) = self.shared.kids().get_mut(&name) {
+                entry.state = was;
+            }
+            self.shared.changed.notify_waiters();
+            let msg = task
+                .get("status")
+                .and_then(|s| s.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::a2a::artifact_text(&task));
+            return Err(Error::A2a(if msg.is_empty() {
+                format!("child {name} rejected message")
+            } else {
+                msg
+            }));
+        }
         if let Some(e) = self.shared.kids().get_mut(&name) {
             e.last_task = task
                 .get("id")

@@ -546,10 +546,13 @@ impl TaskHub {
 
     pub async fn wait_kick(&self) {
         loop {
+            let notified = self.kick.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.take_kick() {
                 return;
             }
-            self.kick.notified().await;
+            notified.await;
         }
     }
 
@@ -841,17 +844,65 @@ fn extract_json(raw: &str) -> Result<Value> {
             return Ok(v);
         }
     }
-    let start = t.find('{').ok_or_else(|| {
-        Error::Provider("the user's proxy did not return JSON".into())
-    })?;
-    let end = t.rfind('}').ok_or_else(|| {
-        Error::Provider("the user's proxy did not return JSON".into())
-    })?;
-    if end < start {
-        return Err(Error::Provider("the user's proxy did not return JSON".into()));
+    let bytes = t.as_bytes();
+    let mut fallback: Option<Value> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(end) = find_balanced_object(t, i) {
+                if let Ok(v) = serde_json::from_str::<Value>(&t[i..=end]) {
+                    if v.get("status").is_some() {
+                        return Ok(v);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(v);
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
-    serde_json::from_str(&t[start..=end])
-        .map_err(|e| Error::Provider(format!("the user's proxy returned invalid JSON: {e}")))
+    if let Some(v) = fallback {
+        return Ok(v);
+    }
+    Err(Error::Provider(if t.contains('{') {
+        "the user's proxy returned invalid JSON".into()
+    } else {
+        "the user's proxy did not return JSON".into()
+    }))
+}
+
+fn find_balanced_object(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(start) {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -987,6 +1038,15 @@ fn readable_output(raw: &str) -> String {
 }
 
 fn item_plain(item: &Value) -> String {
+    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+        let args = match item.get("arguments") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        return format!("call {name}({})", clip(&args, 400));
+    }
     if let Some(s) = item.get("content").and_then(Value::as_str) {
         return strip_image(s);
     }
